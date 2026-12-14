@@ -16,9 +16,11 @@
 
 package com.couchbase.connect.kafka.handler.sink;
 
+import com.couchbase.client.core.error.CouchbaseException;
 import com.couchbase.client.java.ReactiveCollection;
 import com.couchbase.client.java.json.JsonObject;
-import com.couchbase.client.java.query.ReactiveQueryResult;
+import com.couchbase.client.java.query.QueryMetaData;
+import com.couchbase.client.java.query.QueryStatus;
 import com.couchbase.connect.kafka.config.sink.CouchbaseSinkConfig;
 import com.couchbase.connect.kafka.config.sink.N1qlSinkHandlerConfig;
 import com.couchbase.connect.kafka.util.config.ConfigHelper;
@@ -118,12 +120,7 @@ public class N1qlSinkHandler implements SinkHandler {
     String statement = getStatement(keySpace, node);
     node.put(ID_FIELD, documentId);
 
-    // ReactiveCluster.query is an unholy blend of hot and cold.
-    // Make it truly cold by wrapping it with Mono.defer().
-    Mono<?> action = Mono.defer(() ->
-        params.cluster()
-            .query(statement, queryOptions().parameters(node))
-            .map(ReactiveQueryResult::metaData)); // metadata arrival signals query completion
+    Mono<?> action = runToCompletion(params, statement, node);
 
     ConcurrencyHint concurrencyHint = mode == N1qlSinkHandlerConfig.Operation.UPDATE
         ? ConcurrencyHint.of(documentId) // UPDATE affects only this document
@@ -159,6 +156,38 @@ public class N1qlSinkHandler implements SinkHandler {
     return components.stream()
         .map(it -> "`" + it + "`")
         .collect(Collectors.joining("."));
+  }
+
+  /**
+   * Runs the statement and completes when the query service has finished executing it,
+   * or fails if the query service reports an error at any point in its response.
+   */
+  private static Mono<QueryMetaData> runToCompletion(SinkHandlerParams params, String statement, JsonObject args) {
+    // ReactiveCluster.query is an unholy blend of hot and cold.
+    // Make it truly cold by wrapping it with Mono.defer().
+    return Mono.defer(() -> params.cluster()
+        .query(statement, queryOptions().parameters(args))
+        // The query result is emitted when the response starts, before the statement has finished.
+        // An error the query service reports after that fails only the rows: the metadata still
+        // arrives normally, with the errors in it. For example, a CAS mismatch, when another writer
+        // changes the document between the statement reading it and writing it. So read the rows
+        // to surface that error, and only then take the metadata, which ends the response.
+        .flatMap(result -> result.rowsAsObject().then(result.metaData()))
+        .doOnNext(N1qlSinkHandler::requireSuccess));
+  }
+
+  /**
+   * Fails if the query did not succeed, even if the rows completed normally.
+   * <p>
+   * A cancelled statement (for example, one deleted from system:active_requests)
+   * ends with status STOPPED but reports no errors, so its rows complete normally.
+   * Its mutation may or may not have happened, so it must not count as a success.
+   */
+  private static void requireSuccess(QueryMetaData metaData) {
+    if (metaData.status() != QueryStatus.SUCCESS) {
+      throw new CouchbaseException("N1QL statement finished with status " + metaData.status()
+          + " (requestId=" + metaData.requestId() + ", warnings=" + metaData.warnings() + ")");
+    }
   }
 
   private static String defaultIfEmpty(String s, String defaultValue) {
